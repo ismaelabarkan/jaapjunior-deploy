@@ -1,0 +1,133 @@
+import { Anthropic } from "@llamaindex/anthropic";
+import { QdrantVectorStore } from "@llamaindex/qdrant";
+import { OpenAI, OpenAIEmbedding } from "@llamaindex/openai";
+import { SimpleDirectoryReader } from "@llamaindex/readers/directory";
+import { ContextChatEngine, Settings, storageContextFromDefaults, VectorStoreIndex, } from "llamaindex";
+import { getEnvOrThrow } from "./get-env.js";
+import { Openrouter } from "./openrouter.js";
+Settings.embedModel = new OpenAIEmbedding({
+    model: "text-embedding-ada-002",
+});
+Settings.chunkOverlap = 100;
+const qdrantUri = getEnvOrThrow("QDRANT_URI");
+function getQdrantConfig(uri) {
+    return { url: uri };
+}
+async function createIndex(collectionName, dataDir = "./jw") {
+    console.log(`Creating index. collectionName: ${collectionName}, dataDir: ${dataDir}`);
+    const qdrantConfig = getQdrantConfig(qdrantUri);
+    console.log(`Qdrant config:`, qdrantConfig);
+    const vectorStore = new QdrantVectorStore({
+        collectionName,
+        ...qdrantConfig,
+    });
+    console.log("Initializing storage context...");
+    const storageContext = await storageContextFromDefaults({ vectorStore });
+    console.log("Loading documents...");
+    const reader = new SimpleDirectoryReader();
+    const docs = await reader.loadData(dataDir);
+    console.log(`Creating vector store index with ${docs.length} documents...`);
+    const index = await VectorStoreIndex.fromDocuments(docs, {
+        storageContext,
+    });
+    console.log("Index created successfully");
+    return index;
+}
+export const llms = {
+    "4.1": () => new OpenAI({ model: "gpt-4.1", temperature: 0.2 }),
+    qwen3: () => new Openrouter({
+        model: "qwen/qwen3-235b-a22b-2507",
+        temperature: 0.2,
+        maxTokens: 100000,
+        additionalChatOptions: {
+            provider: {
+                sort: "throughput",
+            },
+        },
+    }),
+    "haiku-4.5": () => new Anthropic({
+        model: "claude-haiku-4-5-20251001",
+        temperature: 0.2,
+    }),
+};
+class Agent {
+    index;
+    model;
+    prompt;
+    constructor(index, model, prompt) {
+        this.index = index;
+        this.model = model;
+        this.prompt = prompt;
+    }
+    static async fromConfig(config) {
+        const index = await createIndex(config.collectionName, config.dataPath);
+        const prompt = await Bun.file(config.promptPath).text();
+        return new Agent(index, config.model, prompt);
+    }
+    async query(q, chatHistory, db, model) {
+        const actualModel = model || this.model;
+        console.log("Creating chat engine...");
+        const retriever = this.index.asRetriever({
+            similarityTopK: 10,
+        });
+        const llm = llms[actualModel]();
+        const chatEngine = new ContextChatEngine({
+            retriever,
+            nodePostprocessors: [],
+            systemPrompt: this.prompt,
+            chatModel: llm,
+        });
+        const startTime = Date.now();
+        console.log("Chat engine created. Sending message");
+        const response = await chatEngine.chat({
+            message: q,
+            chatHistory,
+        });
+        const endTime = Date.now();
+        const responseTime = endTime - startTime;
+        console.log("Model responded", actualModel, responseTime);
+        db.prepare("INSERT INTO model_responses (model, response_time) VALUES ($1, $2)").run({
+            $1: actualModel,
+            $2: responseTime,
+        });
+        response.message.options ??= {};
+        // @ts-expect-error
+        response.message.options.model = actualModel;
+        // @ts-expect-error
+        response.message.options.prompt = this.prompt;
+        return response;
+    }
+}
+const agentConfigs = {
+    jw: {
+        collectionName: "jaapjunior",
+        dataPath: "./jw/bronnen",
+        promptPath: "./jw/prompt.md",
+        model: "4.1",
+    },
+    wmo: {
+        collectionName: "wmo",
+        dataPath: "./wmo/bronnen",
+        promptPath: "./wmo/prompt.md",
+        model: "4.1",
+    },
+    "cs-wmo": {
+        collectionName: "cs-wmo",
+        dataPath: "./cs-wmo/bronnen",
+        promptPath: "./cs-wmo/prompt.md",
+        model: "haiku-4.5",
+    },
+};
+const agentCache = {};
+async function getAgent(name) {
+    if (!agentCache[name]) {
+        console.log(`🚀 Initializing ${name.toUpperCase()} agent...`);
+        agentCache[name] = Agent.fromConfig(agentConfigs[name]);
+    }
+    return agentCache[name];
+}
+export const agents = {
+    jw: () => getAgent("jw"),
+    wmo: () => getAgent("wmo"),
+    "cs-wmo": () => getAgent("cs-wmo"),
+};
